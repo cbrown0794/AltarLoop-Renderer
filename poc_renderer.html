@@ -1,0 +1,1098 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Altar Loops PoC Renderer</title>
+<link rel="stylesheet" href="/studio_src/fonts.css">
+<link rel="stylesheet" href="/studio_src/text-fonts.css">
+<link rel="stylesheet" href="/custom_fonts.css">
+<style>
+  html, body { margin: 0; padding: 0; background: #000; overflow: hidden; }
+  #screen { position: relative; overflow: hidden; background: #000; isolation: isolate; }
+  #gl { display: block; width: 100%; height: 100%; }
+  .poc-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
+</style>
+</head>
+<body>
+<div id="screen" class="studio-screen">
+  <canvas id="gl"></canvas>
+</div>
+<script src="/studio_src/text-fx.js"></script>
+<script>
+(async function () {
+const postParent = (msg) => { try { if (window.parent && window.parent !== window) window.parent.postMessage(msg, "*"); } catch (e) {} };
+const postStatus = (m) => postParent({ type: "poc-status", msg: String(m) });
+const log = (m) => { postStatus(m); return fetch("/log", { method: "POST", body: String(m) }).catch(() => {}); };
+const qs = new URLSearchParams(location.search);
+
+try {
+  await log("Loading design assets...");
+  const [bundleResp, designResp, moResp, mediaResp] = await Promise.all([
+    fetch("/poc_bundle.json"),
+    fetch("/resolved_design.json", { cache: "no-store" }),
+    fetch("/mo_ranges.json").catch(() => null),
+    fetch("/media_config.json", { cache: "no-store" }).catch(() => null),
+  ]);
+  const B = await bundleResp.json();
+  const design = await designResp.json();
+  const MO_RANGES = (moResp && moResp.ok) ? await moResp.json() : { looks: {}, fins: {} };
+  const MEDIA_CFG = (mediaResp && mediaResp.ok) ? await mediaResp.json() : {};
+
+  // Dynamic Proxy matching scripture.js so "f:Family|weight|i" custom/system fonts resolve seamlessly
+  B.TEXT_FONTS_BASE = B.TEXT_FONTS;
+  B.TEXT_FONTS = new Proxy(B.TEXT_FONTS_BASE, {
+    get(t, k) {
+      if (k in t) return t[k];
+      if (typeof k === "string" && k.indexOf("f:") === 0) {
+        const p = k.slice(2).split("|");
+        return [p[0], +p[1] || 400, p[2] === "i" ? "italic" : ""];
+      }
+      return undefined;
+    }
+  });
+
+  // ---- 1. Normalize state using exact studio.js + scripture.js rules ----
+  const s = Object.assign({}, B.DEFAULTS);
+  const rawS = design.s || {};
+  let rawLk = rawS.look != null ? +rawS.look : s.look;
+  if (B.TEST_LOOKS && B.TEST_LOOKS[String(Math.round(rawLk))] != null) rawLk = B.TEST_LOOKS[String(Math.round(rawLk))];
+  const normLk = Math.max(0, Math.min(B.LOOKS.length - 1, Math.round(rawLk)));
+  const normFn = Math.max(0, Math.min(B.FINISHES.length - 1, Math.round(rawS.finish != null ? +rawS.finish : s.finish)));
+  // Hydrate minimal/partial JSON or #hash inputs with look/finish/palette defaults without altering full AL1- codes
+  if (Object.keys(rawS).length <= 14 && !("lx1" in rawS)) {
+    Object.assign(s, B.LOOK_DEFAULTS[normLk] || {}, B.FIN_DEFAULTS[normFn] || {});
+  }
+  const hex2 = rgb => rgb.map(v => (v < 16 ? "0" : "") + v.toString(16)).join("");
+  if (rawS.palette != null && !("c0" in rawS)) {
+    const P = B.PALETTES[Math.round(+rawS.palette)];
+    if (P) B.COLORS.forEach((c, i) => { s[c] = hex2(P[i + 1]); });
+  }
+  Object.keys(rawS).forEach(k => {
+    if (!(k in B.DEFAULTS)) return;
+    const d = B.DEFAULTS[k];
+    let v = rawS[k];
+    if (typeof d === "number") {
+      v = +v;
+      if (isFinite(v)) s[k] = Math.max(-1e5, Math.min(1e5, v));
+    } else if (typeof d === "string") {
+      v = String(v == null ? "" : v).toLowerCase().replace(/^#/, "");
+      if (B.HEXK.indexOf(k) >= 0 ? /^[0-9a-f]{6}$/.test(v) : (k === "kf" ? v.length <= 6000 : v.length <= 64)) s[k] = v;
+    } else {
+      s[k] = v;
+    }
+  });
+  if (!("fcol" in rawS)) s.fcol = 0;
+  if (!("dfMotion" in rawS)) s.dfMotion = 1;
+  if (!("ease" in rawS)) s.ease = 0;
+  if (!("mv" in rawS)) s.mv = 0;
+  if (B.TEST_LOOKS && B.TEST_LOOKS[String(s.look)] != null) s.look = B.TEST_LOOKS[String(s.look)];
+  s.look = Math.max(0, Math.min(B.LOOKS.length - 1, Math.round(s.look)));
+  s.finish = Math.max(0, Math.min(B.FINISHES.length - 1, Math.round(s.finish)));
+  s.loop = Math.max(1, Math.min(600, s.loop));
+  s.speed = Math.max(0, Math.min(20, s.speed));
+
+  const seed = typeof design.seed === "number" ? design.seed : 3.7;
+  const isPreview = qs.get("preview") === "1";
+  let W = +(qs.get("w") || (isPreview ? 960 : (s.w || 1920)));
+  let H = +(qs.get("h") || (isPreview ? Math.round(960 * (s.h || 1080) / (s.w || 1920)) : (s.h || 1080)));
+  if (isPreview && !qs.get("w")) {
+    const cost = (B.LOOK_COST && B.LOOK_COST[String(s.look)]) || 0;
+    const maxPx = B.HEAVY_PX[s.look] ? 640 * 360 : (cost > 12 ? 720 * 405 : 960 * 540);
+    if (W * H > maxPx) {
+      const sc = Math.sqrt(maxPx / (W * H));
+      W = Math.max(320, Math.round(W * sc));
+      H = Math.max(180, Math.round(H * sc));
+    }
+  }
+  const FPS = +(qs.get("fps") || 30);
+  const TOTAL_FRAMES = +(qs.get("frames") || Math.round(s.loop * FPS));
+  const forceDOM = qs.get("cdp") === "1" || isPreview;
+
+  const tRaw = design.t && typeof design.t === "object" ? design.t : { on: false };
+  const tCfg = Object.assign({}, B.TEXT_DEFAULT, tRaw);
+  tCfg.edges = Object.assign({}, B.TEXT_DEFAULT.edges, tRaw.edges || {});
+  tCfg.on = !!tRaw.on;
+
+  const screen = document.getElementById("screen");
+  screen.style.width = W + "px";
+  screen.style.height = H + "px";
+  const cv = document.getElementById("gl");
+  cv.width = W; cv.height = H;
+
+  // ---- 2. Load fonts (with timeout guard so missing fonts never hang) ----
+  const fontWait = (async () => {
+    await document.fonts.ready;
+    const fontsToLoad = [];
+    if (tCfg.on) {
+      const sample = ((tCfg.word || "") + " AaBbZz0123").trim();
+      [tCfg.font, tCfg.tfont, tCfg.wfont, tCfg.fxFont].forEach(fk => {
+        const f = B.TEXT_FONTS[fk];
+        if (f) fontsToLoad.push(document.fonts.load((f[2] ? f[2] + " " : "") + f[1] + ' 40px "' + f[0] + '"', sample));
+      });
+      fontsToLoad.push(document.fonts.load('500 24px "IBM Plex Mono"', sample));
+    }
+    await Promise.all(fontsToLoad).catch(() => {});
+    await document.fonts.ready;
+  })();
+  await Promise.race([fontWait, new Promise(r => setTimeout(r, 2000))]);
+
+  // ---- 3. Shader preparation (exact aaWrap, dceGLSL, fragFor from studio.js) ----
+  const FRAG_LINES = B.FRAG.split("\n");
+  const DYN_LINE = /^ ?if\((d[yf][A-Z]\w*)>\.001\)/;
+  const DYN_GATES = [];
+  FRAG_LINES.forEach(l => { const m = DYN_LINE.exec(l); if (m && DYN_GATES.indexOf(m[1]) < 0) DYN_GATES.push(m[1]); });
+
+  function aaJitWrap(src) {
+    if (src.indexOf("void main(){") < 0) return src;
+    return src.replace(/precision highp float;/, "precision highp float;\nvec4 AL_FC;\nuniform vec2 aaJit;")
+      .replace(/gl_FragCoord/g, "AL_FC")
+      .replace("void main(){", "void main(){AL_FC=gl_FragCoord+vec4(aaJit,0.,0.);");
+  }
+
+  function aaWrap(src) {
+    const END = " gl_FragColor=vec4(c,1.);}";
+    if (src.slice(-END.length) !== END || src.indexOf("void main(){") < 0) return aaJitWrap(src);
+    return src.replace(/precision highp float;/, "precision highp float;\nvec4 AL_FC;")
+      .replace(/gl_FragCoord/g, "AL_FC")
+      .replace("void main(){", "vec3 lookAt(vec2 AL_P){AL_FC=vec4(AL_P,0.,1.);")
+      .slice(0, -END.length) + " return c;}\n"
+      + "uniform sampler2D aaMid;uniform float aaPass;uniform vec2 aaJit;\n"
+      + "void main(){vec2 q=gl_FragCoord.xy;vec3 acc=vec3(0.);float n=0.;"
+      + "if(aaPass>.5){vec3 c0=texture2D(aaMid,q/r).rgb;float l[9];"
+      + "for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){l[(dy+1)*3+dx+1]=dot(texture2D(aaMid,(q+vec2(float(dx),float(dy)))/r).rgb,vec3(.299,.587,.114));}"
+      + "for(int i=0;i<9;i++)for(int j=0;j<8;j++){if(l[j]>l[j+1]){float t=l[j];l[j]=l[j+1];l[j+1]=t;}}"
+      + "float g=0.,lo=l[0],hi=l[0];for(int i=0;i<8;i++){float d=l[i+1]-l[i];if(d>g){g=d;lo=l[i];hi=l[i+1];}}"
+      + "if(g<.008||max(lo-l[0],l[8]-hi)>g*.6){gl_FragColor=vec4(c0,1.);return;}acc=c0;n=1.;}"
+      + "for(int i=0;i<9;i++){if(aaPass<.5&&i>0)break;if(aaPass>.5&&i==0)continue;"
+      + "vec2 o=i==1?vec2(1.,-3.):i==2?vec2(-1.,3.):i==3?vec2(5.,1.):i==4?vec2(-3.,-5.):i==5?vec2(-5.,5.):i==6?vec2(-7.,-1.):i==7?vec2(3.,7.):i==8?vec2(7.,-7.):aaJit*16.;acc+=lookAt(q+o/16.);n+=1.;}"
+      + "gl_FragColor=vec4(acc/n,1.);}";
+  }
+
+  function dceGLSL(src) {
+    try {
+      const re = /(^|[\n};])[ \t]*(?:highp |mediump |lowp )?(?:float|vec[234]|ivec[234]|bvec[234]|mat[234]|void|int|bool)[ \t]+([A-Za-z_]\w*)[ \t]*\(([^;{)]*)\)[ \t\r\n]*\{/g;
+      const defs = [];
+      let m;
+      while ((m = re.exec(src))) {
+        const st = m.index + m[1].length;
+        let i = re.lastIndex, d = 1;
+        for (; i < src.length && d; i++) {
+          const c = src.charCodeAt(i);
+          if (c === 123) d++; else if (c === 125) d--;
+        }
+        if (d) return src;
+        defs.push({ n: m[2], s: st, e: i });
+        re.lastIndex = i;
+      }
+      if (defs.length < 2) return src;
+      const by = {};
+      defs.forEach(f => { (by[f.n] = by[f.n] || []).push(f); });
+      const keep = {}, todo = [];
+      let outside = "", last = 0;
+      defs.forEach(f => { outside += src.slice(last, f.s) + " "; last = f.e; });
+      outside += src.slice(last);
+      function scan(t) {
+        const w = t.match(/[A-Za-z_]\w*/g) || [];
+        for (let k = 0; k < w.length; k++) { const n = w[k]; if (by[n] && !keep[n]) { keep[n] = 1; todo.push(n); } }
+      }
+      scan(outside);
+      if (by.main && !keep.main) { keep.main = 1; todo.push("main"); }
+      if (!keep.main) return src;
+      while (todo.length) by[todo.pop()].forEach(f => scan(src.slice(f.s, f.e)));
+      let out = "", l2 = 0;
+      defs.forEach(f => { out += src.slice(l2, f.s); if (keep[f.n]) out += src.slice(f.s, f.e); l2 = f.e; });
+      return out + src.slice(l2);
+    } catch (e) { return src; }
+  }
+
+  function fragFor0(look, finish, st, useDCE) {
+    const head = "const int look=" + look + ";const int finish=" + finish + ";";
+    const out = [];
+    let skip = false;
+    for (let i = 0; i < FRAG_LINES.length; i++) {
+      const l = FRAG_LINES[i], m = /^ if\((look|finish)==(\d+)(\)|&&)/.exec(l);
+      if (m) skip = +m[2] !== (m[1] === "look" ? look : finish);
+      else if (!/^  /.test(l)) skip = false;
+      if (!skip && st) { const dm = DYN_LINE.exec(l); if (dm && !(+st[dm[1]] > 0.001)) continue; }
+      if (!skip) out.push(l);
+    }
+    let base = out.join("\n").replace("uniform int look, finish;", head);
+    if (useDCE) base = dceGLSL(base);
+    // Avoid 9x lookAt() unrolling in ANGLE/FXC when previewing, when using Clean TAA (finish===0), or on heavy/raytraced shaders
+    const cost = (B.LOOK_COST && B.LOOK_COST[String(look)]) || 0;
+    const useEdgeWrap = !isPreview && +finish !== 0 && !B.HEAVY_PX[look] && cost <= 10 && base.length <= 30000;
+    return useEdgeWrap ? aaWrap(base) : aaJitWrap(base);
+  }
+
+  // ---- 4. WebGL setup ----
+  let exportDone = false;
+  cv.addEventListener("webglcontextlost", (e) => {
+    e.preventDefault();
+    if (exportDone) return;
+    const em = "WebGL context lost (GPU driver reset or out of memory).";
+    window.__pocError = em;
+    postParent({ type: "poc-error", error: em });
+    fetch("/err", { method: "POST", body: em }).catch(() => {});
+  });
+  const gl = cv.getContext("webgl", { antialias: false, preserveDrawingBuffer: true, powerPreference: "high-performance" });
+  if (!gl) throw new Error("WebGL unavailable");
+  const psc = gl.getExtension("KHR_parallel_shader_compile");
+
+  function compileShaderNoThrow(type, src) {
+    const o = gl.createShader(type);
+    gl.shaderSource(o, src);
+    gl.compileShader(o);
+    return o;
+  }
+  function compileShader(type, src) {
+    const o = compileShaderNoThrow(type, src);
+    if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error("Shader compile error: " + gl.getShaderInfoLog(o));
+    return o;
+  }
+  const vsSrc = "attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}";
+  const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+
+  async function linkMain(useDCE) {
+    const fsSrc = fragFor0(s.look, s.finish, s, useDCE);
+    const fs = compileShaderNoThrow(gl.FRAGMENT_SHADER, fsSrc);
+    const p = gl.createProgram();
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
+    gl.bindAttribLocation(p, 0, "a");
+    gl.linkProgram(p);
+    if (isPreview && psc) {
+      while (!gl.getProgramParameter(p, psc.COMPLETION_STATUS_KHR)) {
+        await new Promise(r => setTimeout(r, 25));
+      }
+    }
+    const ok = gl.getShaderParameter(fs, gl.COMPILE_STATUS) && gl.getProgramParameter(p, gl.LINK_STATUS);
+    const info = ok ? "" : (gl.getShaderInfoLog(fs) || gl.getProgramInfoLog(p) || "Program link failed");
+    return { p, fs, ok, info };
+  }
+
+  await log("Compiling shader (" + (B.LOOKS[s.look] || s.look) + " · " + (B.FINISHES[s.finish] || s.finish) + ")...");
+  let resPr = await linkMain(true);
+  if (!resPr.ok) {
+    gl.deleteProgram(resPr.p);
+    gl.deleteShader(resPr.fs);
+    await log("Retrying full shader source...");
+    resPr = await linkMain(false);
+    if (!resPr.ok) throw new Error("Shader link failed: " + resPr.info);
+  }
+  const pr = resPr.p;
+
+  const pp = gl.createProgram();
+  gl.attachShader(pp, compileShader(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(pp, compileShader(gl.FRAGMENT_SHADER, B.POST));
+  gl.bindAttribLocation(pp, 0, "a");
+  gl.linkProgram(pp);
+
+  const prT = gl.createProgram();
+  gl.attachShader(prT, compileShader(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(prT, compileShader(gl.FRAGMENT_SHADER, B.PR_T));
+  gl.bindAttribLocation(prT, 0, "a");
+  gl.linkProgram(prT);
+
+  let prL = null, UL = null;
+  if (B.PR_L) {
+    const pL = gl.createProgram();
+    const fsL = compileShaderNoThrow(gl.FRAGMENT_SHADER, B.PR_L);
+    gl.attachShader(pL, compileShader(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(pL, fsL);
+    gl.bindAttribLocation(pL, 0, "a");
+    gl.linkProgram(pL);
+    if (gl.getShaderParameter(fsL, gl.COMPILE_STATUS) && gl.getProgramParameter(pL, gl.LINK_STATUS)) {
+      prL = pL;
+      UL = { cur: gl.getUniformLocation(prL, "cur"), r: gl.getUniformLocation(prL, "r") };
+    } else {
+      gl.deleteProgram(pL);
+    }
+  }
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+  const U = {};
+  B.UNIFORMS.forEach(k => { U[k] = gl.getUniformLocation(pr, k); });
+  const aaPassLoc = gl.getUniformLocation(pr, "aaPass");
+  const aaMidLoc = gl.getUniformLocation(pr, "aaMid");
+  const aaJitLoc = gl.getUniformLocation(pr, "aaJit");
+  const UP = {};
+  ["tx", "r", "blur", "grain", "th"].forEach(k => { UP[k] = gl.getUniformLocation(pp, k); });
+  const UT = {
+    cur: gl.getUniformLocation(prT, "cur"),
+    hist: gl.getUniformLocation(prT, "hist"),
+    r: gl.getUniformLocation(prT, "r"),
+    a: gl.getUniformLocation(prT, "a"),
+  };
+
+  // ---- 5. Framebuffers & Half-Float check ----
+  const hfExt = gl.getExtension("OES_texture_half_float");
+  let hfOK = !!(hfExt && gl.getExtension("OES_texture_half_float_linear") && gl.getExtension("EXT_color_buffer_half_float"));
+  const ssOverride = qs.get("ss");
+  const lookCost = (B.LOOK_COST && B.LOOK_COST[String(s.look)]) || 0;
+  const ssK = ssOverride ? +ssOverride : (isPreview ? 1 : (!(hfOK && +s.finish === 0) && !B.HEAVY_PX[s.look] && lookCost <= 10 && W * H * 4 <= 16000000 ? 2 : 1));
+  const TW = W * ssK, TH = H * ssK;
+
+  function makeFboTex() {
+    const tex = gl.createTexture(), fbo = gl.createFramebuffer();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, TW, TH, 0, gl.RGBA, hfOK ? hfExt.HALF_FLOAT_OES : gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    if (hfOK && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      hfOK = false;
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, TW, TH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { tex, fbo };
+  }
+  const f0 = makeFboTex();
+  const fE = makeFboTex();
+  const fH = [makeFboTex(), makeFboTex()];
+
+  // Bind 1x1 black fallback textures for vid / vid2 (look 204) + load custom Look 204 media / overlay if provided
+  const vidTex = gl.createTexture();
+  [1, 2].forEach(unit => {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, vidTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    if (unit === 1) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+  });
+
+  let mediaEl = null, mediaIsVideo = false, mediaAspect = 16 / 9;
+  if (s.look === 204 && MEDIA_CFG && MEDIA_CFG.media) {
+    mediaIsVideo = !!MEDIA_CFG.mediaIsVideo;
+    mediaEl = await new Promise((res) => {
+      if (mediaIsVideo) {
+        const v = document.createElement("video");
+        v.muted = true; v.loop = true; v.playsInline = true; v.preload = "auto";
+        v.onloadeddata = () => { mediaAspect = (v.videoWidth || 16) / (v.videoHeight || 9); res(v); };
+        v.onerror = () => res(null);
+        v.src = MEDIA_CFG.media; v.load();
+      } else {
+        const im = new Image();
+        im.onload = () => { mediaAspect = (im.naturalWidth || 16) / (im.naturalHeight || 9); res(im); };
+        im.onerror = () => res(null);
+        im.src = MEDIA_CFG.media;
+      }
+    });
+    if (mediaEl && !mediaIsVideo) {
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, vidTex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, mediaEl);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.activeTexture(gl.TEXTURE0);
+    }
+  }
+  let ovImgEl = null;
+  if (MEDIA_CFG && MEDIA_CFG.overlay) {
+    ovImgEl = await new Promise((res) => {
+      const im = new Image();
+      im.onload = () => res(im);
+      im.onerror = () => res(null);
+      im.src = MEDIA_CFG.overlay;
+    });
+  }
+
+  // ---- 6. Load Painting textures (looks 249-254) if needed ----
+  const ptTex = [3, 4, 5].map(unit => {
+    const t = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    return t;
+  });
+  gl.activeTexture(gl.TEXTURE0);
+
+  const PT = B.PAINTS[s.look - B.PAINT0];
+  if (PT) {
+    const ptAniso = gl.getExtension("EXT_texture_filter_anisotropic") || gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
+    const imgs = await Promise.all(["base", "ext", "glow"].map(fn => new Promise((res, rej) => {
+      const im = new Image();
+      im.onload = () => res(im);
+      im.onerror = () => rej(new Error("Missing painting asset: " + PT.slug + "/" + fn + ".jpg"));
+      im.src = "/studio_src/paintings/" + PT.slug + "/" + fn + ".jpg";
+    })));
+    imgs.forEach((im, k) => {
+      gl.activeTexture(gl.TEXTURE0 + 3 + k);
+      gl.bindTexture(gl.TEXTURE_2D, ptTex[k]);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, im);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      if (ptAniso) gl.texParameterf(gl.TEXTURE_2D, ptAniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, gl.getParameter(ptAniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    });
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  // ---- 7. Wire Uniforms (setUniforms + setFull + mv rule) ----
+  function rgb(h) { return [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16) / 255); }
+  function fcRot(h, t) {
+    const v = [parseInt(h.slice(0, 2), 16) / 255, parseInt(h.slice(2, 4), 16) / 255, parseInt(h.slice(4, 6), 16) / 255];
+    if (!t) return v;
+    const a = t * 2 * Math.PI, k = Math.cos(a), sn = Math.sin(a), g = 1 / Math.sqrt(3), d = g * (v[0] + v[1] + v[2]);
+    return [
+      v[0] * k + g * (v[1] - v[2]) * sn + g * d * (1 - k),
+      v[1] * k + g * (v[2] - v[0]) * sn + g * d * (1 - k),
+      v[2] * k + g * (v[0] - v[1]) * sn + g * d * (1 - k),
+    ].map(x => Math.max(0, Math.min(1, x)));
+  }
+
+  function setFull(st) {
+    const FC_KEYS = ["fcol","fcAng","fcDrift","fcLeak","fcLkX","fcLkY","fcLoR","fcLoG","fcLoB","fcAR","fcAG","fcAB","fcBR","fcBG","fcBB","fcHiR","fcHiG","fcHiB","fcLkR","fcLkG","fcLkB","fcType","fcSoft","fcBal"];
+    const L = {};
+    FC_KEYS.concat(["c0","c1","c2","c3"]).forEach(k => { L[k] = gl.getUniformLocation(pr, k); });
+    const on = +st.fcol > 0.5;
+    if (L.fcol) gl.uniform1f(L.fcol, on ? (+st.fcol > 1.5 ? 2 : 1) : 0);
+    if (!on) return;
+    const sgOn = +st.fcol > 1.5;
+    if (L.fcType) gl.uniform1f(L.fcType, sgOn ? (+st.sgType || 0) : 0);
+    if (L.fcSoft) gl.uniform1f(L.fcSoft, sgOn && st.sgSoft != null ? +st.sgSoft : 0.5);
+    if (L.fcBal) gl.uniform1f(L.fcBal, sgOn ? (+st.sgBal || 0) : 0);
+    const f = sgOn
+      ? [st.sg0, st.sg1, st.sg2, st.sg3, st.sg4, +st.sgLeak, +st.sgAng, +st.sgDrift, +st.sgLkX, +st.sgLkY]
+      : (B.FC[st.look] || B.FC_DEF);
+    const t = sgOn ? 0 : (+st.fcHue || 0);
+    const C = [f[0], f[1], f[2], f[3], f[4]].map(h => fcRot(h, t));
+    ["fcLo", "fcA", "fcB", "fcHi", "fcLk"].forEach((k, i) => {
+      if (L[k + "R"]) gl.uniform1f(L[k + "R"], C[i][0]);
+      if (L[k + "G"]) gl.uniform1f(L[k + "G"], C[i][1]);
+      if (L[k + "B"]) gl.uniform1f(L[k + "B"], C[i][2]);
+    });
+    ["c0", "c1", "c2", "c3"].forEach((k, i) => { if (L[k]) gl.uniform3f(L[k], C[i][0], C[i][1], C[i][2]); });
+    if (L.fcLeak) gl.uniform1f(L.fcLeak, sgOn ? f[5] : f[5] * (+st.fcLeak || 0));
+    if (L.fcAng) gl.uniform1f(L.fcAng, f[6] * Math.PI / 180);
+    if (L.fcDrift) gl.uniform1f(L.fcDrift, f[7]);
+    if (L.fcLkX) gl.uniform1f(L.fcLkX, f[8]);
+    if (L.fcLkY) gl.uniform1f(L.fcLkY, f[9]);
+  }
+
+  gl.useProgram(pr);
+  gl.uniform2f(U.r, TW, TH);
+  gl.uniform1f(U.seed, seed);
+  if (U.vid) gl.uniform1i(U.vid, 1);
+  if (U.vid2) gl.uniform1i(U.vid2, 2);
+  if (U.vmix) gl.uniform1f(U.vmix, 1);
+  if (U.vasp) gl.uniform1f(U.vasp, mediaAspect);
+  if (U.pb) gl.uniform1i(U.pb, 3);
+  if (U.pe) gl.uniform1i(U.pe, 4);
+  if (U.pg) gl.uniform1i(U.pg, 5);
+  if (PT) {
+    if (U.pasp) gl.uniform1f(U.pasp, PT.aspect);
+    if (U.pext) gl.uniform2f(U.pext, PT.ext[0], PT.ext[1]);
+  }
+  ["ir1", "ir2"].concat(B.COLORS).forEach(c => { const v = rgb(s[c]); if (U[c]) gl.uniform3f(U[c], v[0], v[1], v[2]); });
+  if (U.p1) gl.uniform1f(U.p1, s.p1);
+  if (U.p2) gl.uniform1f(U.p2, s.p2);
+  const tcol = rgb(s.tint || "ffb070");
+  if (U.tintR) gl.uniform1f(U.tintR, tcol[0]);
+  if (U.tintG) gl.uniform1f(U.tintG, tcol[1]);
+  if (U.tintB) gl.uniform1f(U.tintB, tcol[2]);
+  if (U.tintAmt) gl.uniform1f(U.tintAmt, +s.tintAmt || 0);
+  setFull(s);
+
+  const trv = s.speed * s.loop / 12, cyc = Math.max(1, Math.round(trv));
+  if (U.cyc) gl.uniform1f(U.cyc, cyc);
+  if (U.amp) gl.uniform1f(U.amp, trv / cyc);
+
+  const allScalars = [
+    "px1","px2","px3","px4","px5","px6","px7","px8","px9","px10","px11","flow","scale","warp","glow","dark","reeds","refract","htSize","htFill","tlCount","tlGap","tlVary","slDensity","slStrength","slRoll","haSize","haBands","haSoft","crW","crArm","crBar","crGlow","crFlick","arN","arW","arH","arBl","arTr","arLit","arCh","arK","pmMo","reedShape","rdMo","rdSs","rdFs","rdAm","meshN","meshSoft","pwDens","pwAmp","pwFreq","pwDot","dgSize","dgDens","dgDot","fx1","fx2","fx3","lx1","lx2","lx3","shift","shiftY","auCount","auSpread","auSoft","flDetail","flContrast","flDrift","rgCount","rgFall","rgSharp","rayCount","rayOrigin","rayLen","elFog","ptShape","irFill","irAngle","arCount","orbIn","lcBright","lcPulse","tpCount","vtint",
+    "el1","el2","el3","el4","el5","lx4","lx5","fx4","fx5","dyRate","dyTurb","dySwirl","dyWave","dyWaveF","dyPulse","dySway","dyDrift","dyStretch","dyLiquid","dyRipple","dyBreathe","dyFlick","dyBeat","dyPunch","dySweep","dyHue","dyHueW","dySplit","dyEcho","dfRate","dfWobble","dfDrift","dfZoom","dfSway","dfAmt","dfPulse","dfMotion","jmpN","jmpD","inkX","inkY","inkS","inkL","blX","blY","stN","stD","jcN","jcD",
+    "ocOn","ocH0","ocS0","ocL0","ocH1","ocS1","ocL1","ocH2","ocS2","ocL2","ocH3","ocS3","ocL3","ocH4","ocS4","ocL4","ocH5","ocS5","ocL5","ocN","ocC0","ocWl0","ocWr0","ocC1","ocWl1","ocWr1","ocC2","ocWl2","ocWr2","ocC3","ocWl3","ocWr3","ocC4","ocWl4","ocWr4","ocC5","ocWl5","ocWr5","ocK0","ocM0","ocK1","ocM1","ocK2","ocM2","ocK3","ocM3","ocK4","ocM4","ocK5","ocM5"
+  ];
+  allScalars.forEach(k => { if (U[k]) gl.uniform1f(U[k], +(s[k] ?? B.DEFAULTS[k] ?? 0)); });
+  if (U.haTilt) gl.uniform1f(U.haTilt, s.haTilt * Math.PI / 180);
+  if (U.dgTilt) gl.uniform1f(U.dgTilt, s.dgTilt * Math.PI / 180);
+  if (U.angle) gl.uniform1f(U.angle, s.angle * Math.PI / 180);
+  if (U.htAngle) gl.uniform1f(U.htAngle, s.htAngle * Math.PI / 180);
+  if (+s.mv < 0.5 && B.MV_LOOKS.indexOf(+s.look) >= 0 && U.flow) gl.uniform1f(U.flow, 1);
+
+  // ---- 8. Keyframes & Slider Motion (kfApply + moApply) ----
+  const KF_NO = /^(mo_|dy|dm|df|sg|fc|kf|look$|finish$|palette$|loop$|speed$|poster$|ease$)/;
+  function kfParse(str) {
+    const o = { ease: "smooth", keys: {} }, parts = String(str || "").split("|");
+    if (parts[1] === "linear" || parts[1] === "hold") o.ease = parts[1];
+    parts[0].split(";").forEach(e => {
+      const m = /^([A-Za-z]\w*)@([\d.]+)=(-?[\d.]+)$/.exec(e);
+      if (!m || !(m[1] in B.DEFAULTS) || KF_NO.test(m[1]) || !isFinite(+m[3])) return;
+      (o.keys[m[1]] = o.keys[m[1]] || []).push([Math.min(1, Math.max(0, +m[2])), +m[3]]);
+    });
+    Object.keys(o.keys).forEach(k => o.keys[k].sort((a, b) => a[0] - b[0]));
+    return o;
+  }
+  function kfVal(list, ph, ease) {
+    const n = list.length;
+    if (!n) return null;
+    if (n === 1) return list[0][1];
+    for (let i = 0; i < n; i++) {
+      const a = list[i], b = list[(i + 1) % n], ta = a[0], tb = i === n - 1 ? b[0] + 1 : b[0];
+      let p = ph;
+      if (i === n - 1 && p < ta) p += 1;
+      if (p >= ta && p < tb) {
+        let u = tb > ta ? (p - ta) / (tb - ta) : 0;
+        if (ease === "hold") return a[1];
+        if (ease === "smooth") u = u * u * (3 - 2 * u);
+        return a[1] + (b[1] - a[1]) * u;
+      }
+    }
+    return list[0][1];
+  }
+  const kfCur = s.kf ? kfParse(s.kf) : null;
+
+  const lookRangeMap = MO_RANGES.looks[String(s.look)] || {};
+  const finRangeMap = MO_RANGES.fins[String(s.finish)] || {};
+  const moKeys = Object.keys(s).filter(k => /^mo_/.test(k) && !/^mo_fx/.test(k) && +s[k] > 0);
+  function moAndKfApply(ph) {
+    const R = (s.dyRate || 1) * ph * Math.PI * 2;
+    moKeys.forEach((mo, idx) => {
+      const key = mo.slice(3);
+      const v0 = +s[key];
+      const rg = lookRangeMap[key] || finRangeMap[key] || [0, Math.max(1, v0 * 2)];
+      if (!U[key]) return;
+      const e = Math.sin(R + idx * 1.7) * 0.85 + Math.sin(2 * (R + idx * 1.7) + 1.1) * 0.15;
+      const v = v0 + (e > 0 ? rg[1] - v0 : v0 - rg[0]) * e * s[mo];
+      gl.uniform1f(U[key], Math.max(rg[0], Math.min(rg[1], v)));
+    });
+    if (kfCur) {
+      for (const k in kfCur.keys) {
+        if (U[k] && kfCur.keys[k].length) gl.uniform1f(U[k], kfVal(kfCur.keys[k], ph, kfCur.ease));
+      }
+    }
+  }
+
+  // ---- 9. WebGL single-frame draw (supports both TAA Clean finish=0 & EdgeAA finishes) ----
+  const HX = [.5, .25, .75, .125, .625, .375, .875, .0625];
+  const HY = [.333, .667, .111, .444, .778, .222, .556, .889];
+  const useTAA = hfOK && +s.finish === 0;
+  let prevHW = 0, prevHN = 0;
+
+  async function uploadMediaAt(tSec) {
+    if (!mediaEl || s.look !== 204) return;
+    if (mediaIsVideo) {
+      const dur = isFinite(mediaEl.duration) && mediaEl.duration > 0 ? mediaEl.duration : 1;
+      const target = ((tSec % dur) + dur) % dur;
+      if (Math.abs(mediaEl.currentTime - target) > 0.008) {
+        await new Promise((res) => {
+          const done = () => { mediaEl.removeEventListener("seeked", done); res(); };
+          mediaEl.addEventListener("seeked", done, { once: true });
+          mediaEl.currentTime = target;
+          setTimeout(done, 150);
+        });
+      }
+    }
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, vidTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, mediaEl); } catch (e) {}
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.activeTexture(gl.TEXTURE0);
+  }
+
+  function drawWebGL(t, resetTAA) {
+    let ph = (t % s.loop) / s.loop;
+    if (+s.poster > 0) {
+      const qn = Math.max(1, Math.round(s.loop * s.poster));
+      ph = Math.floor(ph * qn) / qn;
+    }
+    if (+s.ease > 0) {
+      const ek = Math.max(1, Math.round(s.loop / 4));
+      const ef = ph * ek, efl = Math.floor(ef), efr = ef - efl;
+      ph = ph * (1 - s.ease) + ((efl + efr * efr * (3 - 2 * efr)) / ek) * s.ease;
+    }
+
+    let srcTex = f0.tex;
+    if (useTAA && isPreview) {
+      // Studio live preview runs 1 jittered pass per rAF frame and accumulates temporally
+      if (resetTAA) prevHN = 0;
+      const h = prevHN % 8;
+      const jx = HX[h] - 0.5, jy = HY[h] - 0.5;
+      gl.viewport(0, 0, TW, TH);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f0.fbo);
+      gl.useProgram(pr);
+      gl.uniform1f(U.th, ph * Math.PI * 2);
+      moAndKfApply(ph);
+      if (aaJitLoc) gl.uniform2f(aaJitLoc, jx, jy);
+      if (aaPassLoc) {
+        gl.uniform1f(aaPassLoc, 0);
+        gl.uniform1i(aaMidLoc, 6);
+        gl.activeTexture(gl.TEXTURE6);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE0);
+      }
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fH[prevHW].fbo);
+      gl.useProgram(prT);
+      gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, f0.tex);
+      gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, fH[1 - prevHW].tex);
+      gl.uniform1i(UT.cur, 7); gl.uniform1i(UT.hist, 6);
+      gl.uniform2f(UT.r, TW, TH);
+      gl.uniform1f(UT.a, prevHN === 0 ? 1 : Math.max(0.12, 1 / (prevHN + 1)));
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.activeTexture(gl.TEXTURE0);
+      srcTex = fH[prevHW].tex;
+      prevHW = 1 - prevHW;
+      prevHN++;
+    } else if (useTAA) {
+      let hW = 0;
+      for (let h = 0; h < 8; h++) {
+        const jx = HX[h] - 0.5, jy = HY[h] - 0.5;
+        gl.viewport(0, 0, TW, TH);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, f0.fbo);
+        gl.useProgram(pr);
+        gl.uniform1f(U.th, ph * Math.PI * 2);
+        moAndKfApply(ph);
+        if (aaJitLoc) gl.uniform2f(aaJitLoc, jx, jy);
+        if (aaPassLoc) {
+          gl.uniform1f(aaPassLoc, 0);
+          gl.uniform1i(aaMidLoc, 6);
+          gl.activeTexture(gl.TEXTURE6);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+          gl.activeTexture(gl.TEXTURE0);
+        }
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fH[hW].fbo);
+        gl.useProgram(prT);
+        gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, f0.tex);
+        gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, fH[1 - hW].tex);
+        gl.uniform1i(UT.cur, 7); gl.uniform1i(UT.hist, 6);
+        gl.uniform2f(UT.r, TW, TH);
+        gl.uniform1f(UT.a, h === 0 ? 1 : 1 / (h + 1));
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE0);
+        srcTex = fH[hW].tex;
+        hW = 1 - hW;
+      }
+    } else {
+      gl.viewport(0, 0, TW, TH);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f0.fbo);
+      gl.useProgram(pr);
+      gl.uniform1f(U.th, ph * Math.PI * 2);
+      moAndKfApply(ph);
+      if (aaJitLoc) gl.uniform2f(aaJitLoc, 0, 0);
+      if (aaPassLoc) {
+        gl.uniform1f(aaPassLoc, 0);
+        gl.uniform1i(aaMidLoc, 6);
+        gl.activeTexture(gl.TEXTURE6);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE0);
+      }
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      if (aaPassLoc) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fE.fbo);
+        gl.activeTexture(gl.TEXTURE6);
+        gl.bindTexture(gl.TEXTURE_2D, f0.tex);
+        gl.uniform1i(aaMidLoc, 6);
+        gl.uniform1f(aaPassLoc, 1);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.uniform1f(aaPassLoc, 0);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE0);
+        srcTex = fE.tex;
+      } else if (prL && UL) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fE.fbo);
+        gl.useProgram(prL);
+        gl.activeTexture(gl.TEXTURE7);
+        gl.bindTexture(gl.TEXTURE_2D, f0.tex);
+        gl.uniform1i(UL.cur, 7);
+        gl.uniform2f(UL.r, TW, TH);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE0);
+        srcTex = fE.tex;
+      }
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    gl.useProgram(pp);
+    gl.bindTexture(gl.TEXTURE_2D, srcTex);
+    gl.uniform1i(UP.tx, 0);
+    gl.uniform2f(UP.r, W, H);
+    gl.uniform1f(UP.blur, s.blur);
+    gl.uniform1f(UP.grain, s.grain);
+    gl.uniform1f(UP.th, ph * Math.PI * 2);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  // ---- 10. Setup Text Layer (FX/Word fast path or DOM CDP Stage) ----
+  const isDomOrPreview = isPreview || (tCfg.on && ((tCfg.mode !== "fx" && tCfg.mode !== "word") || !!tCfg.crt || forceDOM));
+
+  if (!isDomOrPreview) {
+    let fx = null;
+    const blendMap = { "plus-lighter": "lighter", normal: "source-over" };
+    if (tCfg.on && tCfg.mode === "fx" && window.AltarTextFX) {
+      fx = new AltarTextFX.Fx(screen, B.TEXT_FONTS);
+      fx.update(tCfg, W);
+      fx.take();
+      fx.frame = function () {};
+    }
+
+    // Pre-compute static word layout if tCfg.mode === "word"
+    let wordDraw = null;
+    if (tCfg.on && tCfg.mode === "word") {
+      let word = (tCfg.word || "").trim().replace(/\s+/g, " ");
+      if (tCfg.wcaps) word = word.toUpperCase();
+      if (word) {
+        const f = B.TEXT_FONTS[tCfg.wfont] || B.TEXT_FONTS.anton;
+        const kScale = H / 1080, stageW = Math.round(W / kScale);
+        const fPrefix = (f[2] ? f[2] + " " : "") + f[1] + " ";
+        await document.fonts.load(fPrefix + '100px "' + f[0] + '"', word).catch(() => {});
+        const mCtx = document.createElement("canvas").getContext("2d");
+        mCtx.font = fPrefix + '100px "' + f[0] + '", Georgia, serif';
+        const m = mCtx.measureText(word), l = m.actualBoundingBoxLeft, rr = m.actualBoundingBoxRight, a = m.actualBoundingBoxAscent, d = m.actualBoundingBoxDescent;
+        const kw = Math.min(0.88 * stageW / Math.max(1, l + rr), 0.78 * 1080 / Math.max(1, a + d)) * (tCfg.wscale || 100) / 100;
+        wordDraw = {
+          text: word,
+          font: fPrefix + (100 * kw * kScale) + 'px "' + f[0] + '", Georgia, serif',
+          x: (stageW / 2 + (l - rr) / 2 * kw) * kScale,
+          y: (540 + (a - d) / 2 * kw) * kScale,
+          color: tCfg.fg || "#fff",
+          alpha: (tCfg.wopacity ?? 100) / 100,
+          blend: blendMap[tCfg.wblend] || tCfg.wblend || "source-over",
+        };
+      }
+    }
+
+    const useDirectGLRead = qs.get("glread") === "1" && !fx && !wordDraw;
+    let outCv = null, outCtx = null, glBufs = null;
+    if (useDirectGLRead) {
+      glBufs = [new Uint8Array(W * H * 4), new Uint8Array(W * H * 4)];
+    } else {
+      outCv = document.createElement("canvas");
+      outCv.width = W; outCv.height = H;
+      outCtx = outCv.getContext("2d", { willReadFrequently: true });
+    }
+
+    const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+    await log("mode=" + (useDirectGLRead ? "GL" : "RGBA") + " frames=" + TOTAL_FRAMES + " renderer=" + (dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : "gl") + " TW=" + TW + "x" + TH + " TAA=" + useTAA);
+
+    const postFrame = async (idx, payload) => {
+      let resp = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          resp = await fetch("/frame?i=" + idx, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: payload });
+          if (resp.ok) return;
+        } catch (fe) {
+          if (attempt === 2) throw fe;
+          await new Promise(r => setTimeout(r, 50));
+        }
+      }
+      if (!resp || !resp.ok) throw new Error("Upload failed at frame " + idx);
+    };
+
+    const dt = 1 / FPS;
+    let inFlight = null;
+    for (let i = 0; i < TOTAL_FRAMES; i++) {
+      const t = i / FPS;
+      if (mediaEl && mediaIsVideo) await uploadMediaAt(t);
+      drawWebGL(t);
+
+      let frameBytes;
+      if (useDirectGLRead) {
+        frameBytes = glBufs[i & 1];
+        gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, frameBytes);
+      } else {
+        outCtx.globalAlpha = 1;
+        outCtx.globalCompositeOperation = "source-over";
+        if (tCfg.on && tCfg.bg === "black") {
+          outCtx.fillStyle = "#000"; outCtx.fillRect(0, 0, W, H);
+        } else if (tCfg.on && tCfg.bg === "green") {
+          outCtx.fillStyle = "#00b140"; outCtx.fillRect(0, 0, W, H);
+        } else {
+          outCtx.drawImage(cv, 0, 0, W, H);
+          if (tCfg.on && tCfg.bg === "loop" && tCfg.dim > 0) {
+            outCtx.fillStyle = "rgba(0,0,0," + (tCfg.dim / 100) + ")";
+            outCtx.fillRect(0, 0, W, H);
+          }
+        }
+        if (ovImgEl && !(tCfg.on && (tCfg.bg === "black" || tCfg.bg === "green"))) {
+          outCtx.save();
+          outCtx.globalAlpha = Math.max(0, Math.min(1, MEDIA_CFG.ovOp != null ? +MEDIA_CFG.ovOp : 1));
+          const iw = ovImgEl.naturalWidth || W, ih = ovImgEl.naturalHeight || H;
+          const k = MEDIA_CFG.ovFit === "fit" ? Math.min(W / iw, H / ih) : Math.max(W / iw, H / ih);
+          const dw = iw * k, dh = ih * k;
+          outCtx.drawImage(ovImgEl, (W - dw) / 2, (H - dh) / 2, dw, dh);
+          outCtx.restore();
+        }
+
+        if (fx) {
+          if (i === 0) {
+            fx.t = 0; fx.pr = 1; fx.phase = "hold"; fx.holdAt = 0;
+          } else {
+            const spd = (tCfg.fxSpeed == null ? 100 : tCfg.fxSpeed) / 100;
+            fx.t += dt * spd;
+            if (fx.phase === "in") { fx.pr += dt / Math.max(0.05, tCfg.fxInDur); if (fx.pr >= 1) { fx.pr = 1; fx.phase = "hold"; fx.holdAt = 0; } }
+            else if (fx.phase === "out") { fx.pr -= dt / Math.max(0.05, tCfg.fxOutDur); if (fx.pr <= 0) { fx.pr = 0; fx.phase = tCfg.fxLoop ? "wait" : "gone"; fx.holdAt = 0; } }
+            else if (fx.phase === "hold" && tCfg.fxLoop) { fx.holdAt += dt; if (fx.holdAt > tCfg.fxHold) fx.off(); }
+            else if (fx.phase === "wait") { fx.holdAt += dt; if (fx.holdAt > 0.5) fx.take(); }
+          }
+          fx.paint(fx.t, fx.pr);
+          const txCv = fx.out();
+          outCtx.save();
+          outCtx.globalAlpha = Math.max(0, Math.min(1, (tCfg.fxOpac == null ? 100 : +tCfg.fxOpac) / 100));
+          outCtx.globalCompositeOperation = blendMap[tCfg.fxBlend] || tCfg.fxBlend || "source-over";
+          const dx = (+tCfg.tx || 0) * W / 2, dy = -(+tCfg.ty || 0) * H / 2;
+          outCtx.drawImage(txCv, dx, dy, W, H);
+          outCtx.restore();
+        } else if (wordDraw) {
+          outCtx.save();
+          outCtx.globalAlpha = Math.max(0, Math.min(1, wordDraw.alpha));
+          outCtx.globalCompositeOperation = wordDraw.blend;
+          outCtx.fillStyle = wordDraw.color;
+          outCtx.font = wordDraw.font;
+          outCtx.textAlign = "left";
+          outCtx.textBaseline = "alphabetic";
+          const dx = (+tCfg.tx || 0) * W / 2, dy = -(+tCfg.ty || 0) * H / 2;
+          outCtx.fillText(wordDraw.text, wordDraw.x + dx, wordDraw.y + dy);
+          outCtx.restore();
+        }
+        frameBytes = outCtx.getImageData(0, 0, W, H).data;
+      }
+
+      if (inFlight) await inFlight;
+      inFlight = postFrame(i, frameBytes);
+    }
+    if (inFlight) await inFlight;
+    exportDone = true;
+    await fetch("/done", { method: "POST" });
+  } else {
+    // ---- DOM Text Mode (ticker / scroll / word / crt) driven by CDP Page.captureScreenshot ----
+    const fontRule = k => {
+      const f = B.TEXT_FONTS[k];
+      return '.scr-stage .f-' + k + '{font-family:"' + f[0] + '",Georgia,serif;font-weight:' + f[1] + ';font-style:' + (f[2] || "normal") + '}';
+    };
+    const stEl = document.createElement("style");
+    stEl.textContent = B.TEXT_CSS + Object.keys(B.TEXT_FONTS_BASE).map(fontRule).join("")
+      + "\n.scr-wrap.crt{animation:none!important;}";
+    document.head.appendChild(stEl);
+
+    if (ovImgEl) {
+      const ovDom = document.createElement("img");
+      ovDom.className = "poc-overlay";
+      ovDom.src = MEDIA_CFG.overlay;
+      ovDom.style.objectFit = MEDIA_CFG.ovFit === "fit" ? "contain" : "cover";
+      ovDom.style.opacity = String(MEDIA_CFG.ovOp != null ? MEDIA_CFG.ovOp : 1);
+      screen.appendChild(ovDom);
+    }
+
+    const under = document.createElement("div");
+    under.className = "scr-under" + (tCfg.on && tCfg.bg !== "loop" ? " bg-" + tCfg.bg : "");
+    if (tCfg.on && tCfg.bg === "loop" && tCfg.dim > 0) under.style.background = "rgba(0,0,0," + (tCfg.dim / 100) + ")";
+    const wrap = document.createElement("div");
+    wrap.className = "scr-wrap" + (tCfg.crt ? " crt" : "");
+    wrap.style.zIndex = "2";
+    if (+tCfg.tx || +tCfg.ty) wrap.style.transform = "translate(" + ((+tCfg.tx || 0) * W / 2) + "px," + (-(+tCfg.ty || 0) * H / 2) + "px)";
+    const el = document.createElement("div");
+    el.className = "scr-stage";
+    el.style.setProperty("--fg", tCfg.fg);
+    el.style.setProperty("--ac", tCfg.ac);
+    const kScale = H / 1080, stageW = Math.round(W / kScale);
+    el.style.width = stageW + "px";
+    el.style.transform = "scale(" + kScale + ")";
+    wrap.appendChild(el);
+    screen.appendChild(under);
+    screen.appendChild(wrap);
+
+    const esc = t => String(t).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const fontClass = k => {
+      if (!k) return "f-sans";
+      if (k in B.TEXT_FONTS_BASE) return "f-" + k;
+      if (typeof k === "string" && k.indexOf("f:") === 0) {
+        const c = "fc-" + Array.prototype.reduce.call(k, (a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7).toString(36);
+        if (!document.getElementById(c)) {
+          const f = B.TEXT_FONTS[k], st = document.createElement("style");
+          st.id = c;
+          st.textContent = '.scr-stage .' + c + '{font-family:"' + f[0].replace(/"/g, "") + '",Georgia,serif;font-weight:' + f[1] + ';font-style:' + (f[2] || "normal") + '}';
+          document.head.appendChild(st);
+        }
+        return c;
+      }
+      return "f-sans";
+    };
+    const parts = [];
+    let fx = null;
+
+    if (!tCfg.on) {
+      wrap.style.display = "none";
+      under.style.display = "none";
+    } else if (tCfg.mode === "fx" && window.AltarTextFX) {
+      fx = new AltarTextFX.Fx(wrap, B.TEXT_FONTS);
+      fx.update(tCfg, stageW);
+      fx.take();
+      fx.frame = function () {};
+    } else if (tCfg.mode === "word") {
+      let word = (tCfg.word || "").trim().replace(/\s+/g, " ");
+      if (tCfg.wcaps) word = word.toUpperCase();
+      const f = B.TEXT_FONTS[tCfg.wfont] || B.TEXT_FONTS.anton;
+      wrap.style.mixBlendMode = tCfg.wblend || "normal";
+      if (word) {
+        const ctx2 = document.createElement("canvas").getContext("2d");
+        ctx2.font = (f[2] ? f[2] + " " : "") + f[1] + ' 100px "' + f[0] + '"';
+        const m = ctx2.measureText(word), l = m.actualBoundingBoxLeft, rr = m.actualBoundingBoxRight, a = m.actualBoundingBoxAscent, d = m.actualBoundingBoxDescent;
+        const kw = Math.min(0.88 * stageW / Math.max(1, l + rr), 0.78 * 1080 / Math.max(1, a + d)) * (tCfg.wscale || 100) / 100;
+        const x = stageW / 2 + (l - rr) / 2 * kw, y = 540 + (a - d) / 2 * kw;
+        el.innerHTML = '<svg width="' + stageW + '" height="1080" viewBox="0 0 ' + stageW + ' 1080"><text x="' + x + '" y="' + y + '" fill="' + esc(tCfg.fg) + '" opacity="' + ((tCfg.wopacity ?? 100) / 100) + '" font-family="&quot;' + f[0] + '&quot;, Georgia, serif" font-weight="' + f[1] + '" font-style="' + (f[2] || "normal") + '" font-size="' + (100 * kw) + '" text-rendering="geometricPrecision">' + esc(word) + "</text></svg>";
+      }
+    } else {
+      const onP = (tCfg.passages || []).filter(p => p.on && p.verses && p.verses.length);
+      const custom = (tCfg.ttext || "").split(/\n+/).map(x => x.trim()).filter(Boolean);
+      const useS = tCfg.tsrc !== "custom" && onP.length, useC = tCfg.tsrc !== "scripture" && custom.length;
+      const ticker = tCfg.mode === "ticker" && (useS || useC);
+      const T = (tCfg.tsize || 40) * 1.9, E = tCfg.edges || {};
+      const top = ticker && E.top ? T : 0, bot = ticker && E.bottom ? T : 0, lef = ticker && E.left ? T : 0, rig = ticker && E.right ? T : 0;
+      if ((tCfg.mode === "scroll" || (tCfg.mode === "ticker" && tCfg.tscroll)) && onP.length) {
+        const box = document.createElement("div"), w = Math.min(tCfg.width || 1300, stageW - lef - rig - 120);
+        box.className = "scroll " + fontClass(tCfg.font) + " a-" + (tCfg.align || "center");
+        Object.assign(box.style, { top: top + "px", bottom: bot + "px", left: (lef + (stageW - lef - rig - w) / 2) + "px", width: w + "px", fontSize: (tCfg.size || 64) + "px" });
+        const html = onP.map(p => '<div class="psg">' + (tCfg.refs ? "<h2>" + esc(p.ref) + (p.tr ? " · " + esc(p.tr) : "") + "</h2>" : "") + p.verses.map(v => "<p>" + (tCfg.nums && v[0] ? "<sup>" + esc(v[0]) + "</sup>" : "") + esc(v[1]) + "</p>").join("") + "</div>").join("");
+        const pad = 'style="padding-top:' + (1080 - top - bot) * 0.55 + 'px"';
+        box.innerHTML = '<div class="trk"><div class="copy" ' + pad + ">" + html + '</div><div class="copy" ' + pad + ">" + html + "</div></div>";
+        el.appendChild(box);
+        parts.push({ key: "scroll", trk: box.firstChild, axis: "y", speed: tCfg.scrollSpeed || 40, len: 0 });
+      }
+      if (ticker) {
+        const DOT = '<span class="dot">✦</span>';
+        const sLine = !useS ? "" : onP.map(p => (tCfg.refs ? '<span class="r">' + esc(p.ref) + "</span>" : "") + p.verses.map(v => (tCfg.nums && v[0] ? "<sup>" + esc(v[0]) + "</sup>" : "") + esc(v[1])).join(" ")).join(DOT) + DOT;
+        const line = sLine + (!useC ? "" : custom.map(esc).join(DOT) + DOT);
+        ["top", "bottom", "left", "right"].forEach(side => {
+          if (!E[side]) return;
+          const v = side === "left" || side === "right", d = document.createElement("div");
+          d.className = "edge " + (v ? "v " : "h ") + side + " " + fontClass(tCfg.tfont) + (tCfg.band ? " band" : "");
+          d.style.fontSize = (tCfg.tsize || 40) + "px";
+          if (v) { d.style.width = T + "px"; d.style[side] = "0"; d.style.top = top + "px"; d.style.bottom = bot + "px"; }
+          else { d.style.height = T + "px"; d.style[side] = "0"; }
+          const tag = tCfg.label && (!v || (!E.bottom && !E.top)) ? '<div class="tag">' + esc(tCfg.label) + "</div>" : "";
+          const lane = '<div class="lane"><div class="trk"><div class="copy">' + line + '</div><div class="copy">' + line + "</div></div></div>";
+          d.innerHTML = side === "right" ? lane + tag : tag + lane;
+          el.appendChild(d);
+          parts.push({ key: side, one: line, trk: d.querySelector(".trk"), axis: v ? "y" : "x", speed: tCfg.tickerSpeed || 110, len: 0 });
+        });
+      }
+      // Measure track lengths after layout
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      parts.forEach(p => {
+        const c = p.trk.firstChild;
+        const sizeFn = () => p.axis === "x" ? c.offsetWidth : c.offsetHeight;
+        if (p.one) {
+          c.innerHTML = p.one;
+          const one = sizeFn(), n = one ? Math.ceil((Math.max(stageW, 1080) + 200) / one) : 1;
+          const all = new Array(n + 1).join(p.one);
+          p.trk.children[0].innerHTML = all;
+          p.trk.children[1].innerHTML = all;
+        }
+        p.len = sizeFn();
+      });
+    }
+
+    window.__renderStep = async function (idx, fps) {
+      const t = idx / fps;
+      if (mediaEl && mediaIsVideo) await uploadMediaAt(t);
+      drawWebGL(t);
+      if (fx) {
+        const spd = (tCfg.fxSpeed == null ? 100 : tCfg.fxSpeed) / 100;
+        fx.paint(t * spd, 1.0);
+      }
+      parts.forEach(p => {
+        if (!p.len) return;
+        const o = (t * p.speed) % p.len;
+        p.trk.style.transform = p.axis === "x" ? "translate3d(" + (-o) + "px,0,0)" : "translate3d(0," + (-o) + "px,0)";
+      });
+      return true;
+    };
+    window.__cdpReady = true;
+    if (isPreview) {
+      // Scale #screen to fit the iframe viewport cleanly
+      function fitPreview() {
+        const k = Math.min(window.innerWidth / W, window.innerHeight / H);
+        screen.style.transformOrigin = "top left";
+        screen.style.transform = "scale(" + k + ")";
+        screen.style.marginLeft = Math.max(0, (window.innerWidth - W * k) / 2) + "px";
+        screen.style.marginTop = Math.max(0, (window.innerHeight - H * k) / 2) + "px";
+      }
+      fitPreview();
+      window.addEventListener("resize", fitPreview);
+
+      let playing = true, curT = 0, lastNow = 0;
+      const drawAt = (t, resetTAA) => {
+        curT = ((t % s.loop) + s.loop) % s.loop;
+        if (mediaEl && mediaIsVideo) {
+          const dur = isFinite(mediaEl.duration) && mediaEl.duration > 0 ? mediaEl.duration : 1;
+          if (!playing) uploadMediaAt(curT);
+          else {
+            if (mediaEl.paused) mediaEl.play().catch(() => {});
+            gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, vidTex);
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+            try { if (mediaEl.readyState >= 2) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, mediaEl); } catch (e) {}
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.activeTexture(gl.TEXTURE0);
+          }
+        }
+        drawWebGL(curT, resetTAA);
+        if (fx) {
+          const spd = (tCfg.fxSpeed == null ? 100 : tCfg.fxSpeed) / 100;
+          fx.paint(curT * spd, 1.0);
+        }
+        parts.forEach(p => {
+          if (!p.len) return;
+          const o = (curT * p.speed) % p.len;
+          p.trk.style.transform = p.axis === "x" ? "translate3d(" + (-o) + "px,0,0)" : "translate3d(0," + (-o) + "px,0)";
+        });
+        postParent({ type: "poc-time", t: curT, loop: s.loop });
+      };
+      window.addEventListener("message", ev => {
+        const d = ev.data || {};
+        if (d.type === "set-playing") {
+          playing = !!d.playing; lastNow = performance.now();
+          if (mediaEl && mediaIsVideo && !playing) mediaEl.pause();
+        }
+        if (d.type === "seek") { playing = false; if (mediaEl && mediaIsVideo) mediaEl.pause(); drawAt(+d.t || 0, true); }
+        if (d.type === "restart") { lastNow = performance.now(); if (fx) fx.take(); drawAt(0, true); }
+        if (d.type === "set-text") { wrap.style.display = under.style.display = d.on ? "" : "none"; }
+      });
+      function tick(now) {
+        if (playing) {
+          const dt = lastNow ? Math.min(0.1, (now - lastNow) / 1000) : 0;
+          try { drawAt(curT + dt, false); } catch (e) {
+            const em = String(e && (e.stack || e));
+            window.__pocError = em;
+            postParent({ type: "poc-error", error: em });
+            return;
+          }
+        }
+        lastNow = now;
+        requestAnimationFrame(tick);
+      }
+      drawAt(0, true);
+      postParent({ type: "poc-ready" });
+      requestAnimationFrame(tick);
+    } else {
+      await log("mode=CDP ready frames=" + TOTAL_FRAMES + " W=" + W + " H=" + H);
+    }
+  }
+} catch (err) {
+  const em = String(err && (err.stack || err));
+  await fetch("/err", { method: "POST", body: em }).catch(() => {});
+  postParent({ type: "poc-error", error: em });
+  window.__pocError = em;
+}
+})();
+</script>
+</body>
+</html>

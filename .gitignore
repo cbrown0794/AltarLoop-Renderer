@@ -1,0 +1,20 @@
+# Browser caches / temp Chrome profiles
+.chrome_gui/
+.chrome_tmp/
+_chrome_*/
+
+# Rendered media outputs & temporary frames
+outputs/
+poc_frames/
+poc_bg_frames/
+*.mp4
+*.mov
+ffmpeg.log
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Unrelated local docs
+CNT3004 Work Split and Task List.docx

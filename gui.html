@@ -1,0 +1,400 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Altar Loops · Studio Renderer PoC</title>
+<style>
+  :root {
+    --bg: #0b0a0d; --panel: #141217; --card: #0e0d11; --line: #27232d;
+    --text: #eee7dd; --muted: #988f86; --accent: #f0641e; --accent2: #ffb578;
+    --ok: #66d98e; --warn: #ffca63;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 system-ui, -apple-system, sans-serif; height: 100vh; display: grid; grid-template-columns: 410px 1fr; overflow: hidden; }
+  .left { background: var(--panel); border-right: 1px solid var(--line); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
+  .right { display: flex; flex-direction: column; padding: 14px 16px; gap: 10px; min-width: 0; }
+  .hdr { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  h1 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: 0.01em; }
+  .badge { font: 600 10px ui-monospace, monospace; text-transform: uppercase; letter-spacing: 0.08em; padding: 2px 6px; border-radius: 4px; background: rgba(240,100,30,0.14); color: var(--accent2); border: 1px solid rgba(240,100,30,0.3); }
+  .sub { font-size: 11.5px; color: var(--muted); }
+  label { display: block; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 4px; }
+  textarea, input[type=text], input[type=number], select { width: 100%; background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; font: 12px/1.4 ui-monospace, Menlo, monospace; }
+  textarea { resize: vertical; min-height: 76px; font-size: 11px; }
+  textarea:focus, input:focus, select:focus { outline: none; border-color: #554c61; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .row3 { display: grid; grid-template-columns: 1fr 1fr 1.2fr; gap: 8px; }
+  .btns { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+  button { cursor: pointer; border: 1px solid var(--line); background: #1e1b22; color: var(--text); border-radius: 6px; padding: 7px 11px; font: 600 12px system-ui, sans-serif; }
+  button:hover:not(:disabled) { border-color: #494252; background: #26222c; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #120802; }
+  button.primary:hover:not(:disabled) { background: #f87431; }
+  button.small { padding: 5px 9px; font-size: 11px; }
+  button.danger { border-color: #6b2929; color: #ff9c9c; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 7px; padding: 9px 10px; }
+  .info { font: 11.5px/1.55 ui-monospace, monospace; color: var(--accent2); white-space: pre-line; }
+  .font-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .chip { font: 11px ui-monospace, monospace; padding: 2px 7px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); }
+  .chip.ok { border-color: rgba(102,217,142,0.35); color: var(--ok); }
+  .chip.warn { border-color: rgba(255,202,99,0.45); color: var(--warn); }
+  .ck { display: inline-flex; align-items: center; gap: 6px; font: 12px system-ui, sans-serif; color: var(--muted); cursor: pointer; text-transform: none; letter-spacing: 0; margin: 0; }
+  .ck input { width: auto; accent-color: var(--accent); }
+  .prog-wrap { display: none; flex-direction: column; gap: 4px; }
+  .prog-wrap.show { display: flex; }
+  .prog-head { display: flex; justify-content: space-between; font: 11px ui-monospace, monospace; color: var(--accent2); }
+  .prog-bar { height: 6px; background: #09080b; border: 1px solid var(--line); border-radius: 99px; overflow: hidden; }
+  .prog-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.2s linear; }
+  .log { flex: 1; min-height: 92px; background: #09080b; border: 1px solid var(--line); border-radius: 6px; padding: 8px; font: 11px/1.4 ui-monospace, monospace; color: #b5aca2; overflow-y: auto; white-space: pre-wrap; }
+  .stage-box { flex: 1; min-height: 0; background: #000; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; position: relative; display: flex; align-items: center; justify-content: center; }
+  .stage-msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px; text-align: center; font: 13px/1.55 ui-monospace, monospace; color: var(--muted); background: rgba(9, 8, 11, 0.88); pointer-events: none; white-space: pre-wrap; }
+  .stage-msg.err { color: #ff8e7a; background: rgba(24, 8, 8, 0.92); }
+  .stage-msg.hidden { display: none; }
+  iframe { width: 100%; height: 100%; border: 0; background: #000; }
+  .transport { display: flex; align-items: center; gap: 9px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 13px; }
+  .transport input[type=range] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+  .time { font: 12px ui-monospace, monospace; min-width: 118px; text-align: right; color: var(--accent2); }
+  a.dl { color: var(--accent2); font: 600 12px system-ui, sans-serif; text-decoration: none; padding: 6px 10px; border: 1px solid var(--accent); border-radius: 6px; display: none; }
+  a.dl:hover { background: rgba(240,100,30,0.12); }
+  input[type=file] { display: none; }
+</style>
+</head>
+<body>
+  <div class="left">
+    <div>
+      <div class="hdr">
+        <h1>Altar Loops · PoC Renderer</h1>
+        <span class="badge">GLSL + CDP</span>
+      </div>
+      <div class="sub">321 looks · 218 finishes · 48 FX &amp; scripture text modes</div>
+    </div>
+
+    <div>
+      <label>Design Input (AL1-, AL- short code, Studio URL, #hash, or JSON)</label>
+      <textarea id="inp" placeholder="Paste any Altar Code, altarloops.com/s/..., Studio URL, or JSON..."></textarea>
+    </div>
+
+    <div class="btns">
+      <button id="btn-load" class="primary">Load &amp; Preview</button>
+      <button id="btn-default">Load Test Design</button>
+    </div>
+
+    <div class="card">
+      <div id="info" class="info">No design loaded yet.</div>
+      <div id="font-chips" class="font-chips"></div>
+    </div>
+
+    <div class="card">
+      <label>Assets (Custom Fonts, Look 204 Media, Overlays)</label>
+      <div class="btns">
+        <button id="btn-font" class="small" type="button">+ Add Font</button>
+        <button id="btn-media" class="small" type="button">Look 204 Media</button>
+        <button id="btn-ov" class="small" type="button">Overlay Image</button>
+        <button id="btn-clear-media" class="small" type="button" style="display:none">Clear Media</button>
+      </div>
+      <div id="asset-note" class="sub" style="margin-top:5px">All 9 Studio fonts bundled locally.</div>
+      <input id="file-font" type="file" accept=".ttf,.otf,.woff,.woff2">
+      <input id="file-media" type="file" accept="image/*,video/mp4,video/quicktime,video/webm">
+      <input id="file-ov" type="file" accept="image/*">
+    </div>
+
+    <div class="row">
+      <div>
+        <label>Resolution</label>
+        <select id="res-preset">
+          <option value="design">From Design</option>
+          <option value="1920x1080" selected>1920×1080 (1080p)</option>
+          <option value="3840x2160">3840×2160 (4K UHD)</option>
+          <option value="1280x720">1280×720 (720p)</option>
+          <option value="1080x1920">1080×1920 (9:16 Vertical)</option>
+          <option value="1080x1080">1080×1080 (1:1 Square)</option>
+          <option value="custom">Custom</option>
+        </select>
+      </div>
+      <div>
+        <label>Codec</label>
+        <select id="codec">
+          <option value="h264" selected>H.264 (.mp4)</option>
+          <option value="prores">ProRes 4444 (.mov)</option>
+          <option value="hap">HAP (.mov)</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="custom-res" class="row" style="display:none">
+      <div><label>Width</label><input id="w-in" type="number" value="1920"></div>
+      <div><label>Height</label><input id="h-in" type="number" value="1080"></div>
+    </div>
+
+    <div class="row3">
+      <div><label>FPS</label><input id="fps" type="number" value="30" min="1" max="120"></div>
+      <div><label>Frames (0=full)</label><input id="frames" type="number" value="0" min="0"></div>
+      <div><label>Output File</label><input id="out-name" type="text" value="altar_render.mp4"></div>
+    </div>
+
+    <div class="btns" style="justify-content:space-between">
+      <label class="ck"><input id="fast-chk" type="checkbox"> Fast 1× (skip 2× SSAA)</label>
+      <button id="btn-folder" class="small" type="button">Outputs Folder</button>
+    </div>
+
+    <div class="btns">
+      <button id="btn-render" class="primary" disabled>Render Export</button>
+      <button id="btn-cancel" class="danger" style="display:none">Cancel</button>
+      <a id="dl-link" class="dl" href="#" target="_blank">Open Output</a>
+    </div>
+
+    <div id="prog-wrap" class="prog-wrap">
+      <div class="prog-head"><span id="prog-phase">Idle</span><span id="prog-pct">0%</span></div>
+      <div class="prog-bar"><div id="prog-fill" class="prog-fill"></div></div>
+    </div>
+
+    <div id="log" class="log">Ready. Paste any code or URL from altarloops.com, or click "Load Test Design".</div>
+  </div>
+
+  <div class="right">
+    <div class="stage-box">
+      <iframe id="prev-frame" src="about:blank"></iframe>
+      <div id="stage-msg" class="stage-msg">Paste an Altar Code or Studio URL on the left, or click "Load Test Design".</div>
+    </div>
+    <div class="transport">
+      <button id="btn-play">Pause</button>
+      <button id="btn-restart" class="small">Restart</button>
+      <button id="btn-text" data-on="1">Text: On</button>
+      <input id="scrub" type="range" min="0" max="40" step="0.01" value="0">
+      <span id="time-lbl" class="time">0.00 / 40.00 s</span>
+    </div>
+  </div>
+
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const inp = $("inp"), info = $("info"), fontChips = $("font-chips"), logEl = $("log");
+  const frame = $("prev-frame"), stageMsg = $("stage-msg"), assetNote = $("asset-note");
+  const scrub = $("scrub"), timeLbl = $("time-lbl"), btnPlay = $("btn-play"), btnText = $("btn-text");
+  const btnLoad = $("btn-load"), btnDefault = $("btn-default");
+  const btnRender = $("btn-render"), btnCancel = $("btn-cancel"), dlLink = $("dl-link"), resPreset = $("res-preset");
+  const progWrap = $("prog-wrap"), progPhase = $("prog-phase"), progPct = $("prog-pct"), progFill = $("prog-fill");
+  let playing = true, loopSec = 40, designMeta = null, pollTimer = 0;
+
+  function appendLog(msg) { logEl.textContent = msg; logEl.scrollTop = logEl.scrollHeight; }
+  function setStageMsg(msg, isErr) {
+    if (!msg) { stageMsg.classList.add("hidden"); stageMsg.classList.remove("err"); stageMsg.textContent = ""; return; }
+    stageMsg.textContent = msg;
+    stageMsg.classList.toggle("err", !!isErr);
+    stageMsg.classList.remove("hidden");
+  }
+  function reloadPreview() {
+    if (!designMeta) return;
+    setStageMsg("Initializing preview...");
+    frame.src = "/poc_renderer.html?preview=1&t=" + Date.now();
+  }
+
+  resPreset.addEventListener("change", () => {
+    $("custom-res").style.display = resPreset.value === "custom" ? "grid" : "none";
+  });
+  $("codec").addEventListener("change", () => {
+    const ext = $("codec").value === "h264" ? ".mp4" : ".mov";
+    $("out-name").value = $("out-name").value.replace(/\.(mp4|mov)$/i, "") + ext;
+  });
+
+  function renderFontChips(fonts) {
+    fontChips.innerHTML = "";
+    (fonts || []).forEach(f => {
+      const sp = document.createElement("span");
+      const ok = f.source === "bundled" || f.source === "custom-file";
+      sp.className = "chip " + (ok ? "ok" : "warn");
+      sp.textContent = f.label + (f.source === "bundled" ? " · bundled" : f.source === "custom-file" ? " · custom" : " · system/upload");
+      fontChips.appendChild(sp);
+    });
+  }
+
+  async function loadDesign() {
+    const raw = inp.value.trim();
+    if (!raw) return;
+    info.textContent = "Resolving design...";
+    fontChips.innerHTML = "";
+    setStageMsg("Resolving design...");
+    btnLoad.disabled = true;
+    btnDefault.disabled = true;
+    try {
+      const r = await fetch("/api/load", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: raw })
+      });
+      const j = await r.json().catch(() => ({ ok: false, error: "Invalid server response (" + r.status + ")" }));
+      if (!r.ok || !j.ok) {
+        const errTxt = j.error || ("HTTP " + r.status);
+        info.textContent = "Error: " + errTxt;
+        setStageMsg("Failed to resolve design:\n" + errTxt, true);
+        return;
+      }
+      designMeta = j.summary;
+      loopSec = designMeta.loop;
+      scrub.max = String(loopSec);
+      scrub.value = "0";
+      timeLbl.textContent = "0.00 / " + loopSec.toFixed(2) + " s";
+      info.textContent =
+        `${designMeta.lookName} (${designMeta.look}) · ${designMeta.finishName} (${designMeta.finish})\n` +
+        `Loop: ${designMeta.loop}s · Native: ${designMeta.w}×${designMeta.h} · Seed: ${designMeta.seed}\n` +
+        `Text: ${designMeta.textOn ? designMeta.textMode : "off"}` +
+        (designMeta.look === 204 ? "\nLook 204: attach Look 204 Media below if desired." : "");
+      renderFontChips(designMeta.fontsUsed);
+      btnRender.disabled = false;
+      playing = true;
+      btnPlay.textContent = "Pause";
+      btnText.dataset.on = "1";
+      btnText.textContent = "Text: On";
+      reloadPreview();
+    } catch (e) {
+      const errTxt = String(e && e.message ? e.message : e);
+      info.textContent = "Error: " + errTxt;
+      setStageMsg("Request failed:\n" + errTxt, true);
+    } finally {
+      btnLoad.disabled = false;
+      btnDefault.disabled = false;
+    }
+  }
+
+  btnLoad.addEventListener("click", loadDesign);
+  inp.addEventListener("paste", () => setTimeout(loadDesign, 0));
+  btnDefault.addEventListener("click", async () => {
+    const r = await fetch("/api/default");
+    inp.value = (await r.text()).trim();
+    await loadDesign();
+  });
+
+  // Upload custom font / media / overlay
+  function readB64(file) {
+    return new Promise((res, rej) => {
+      const fr = new FileReader();
+      fr.onload = () => res(fr.result.split(",")[1]);
+      fr.onerror = rej;
+      fr.readAsDataURL(file);
+    });
+  }
+  $("btn-font").addEventListener("click", () => $("file-font").click());
+  $("file-font").addEventListener("change", async (e) => {
+    const f = e.target.files && e.target.files[0]; if (!f) return;
+    const dataB64 = await readB64(f);
+    const r = await fetch("/api/fonts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: f.name, dataB64 }) });
+    const j = await r.json();
+    if (j.ok) {
+      assetNote.textContent = `Custom fonts loaded: ${j.fonts.map(x => x.family).join(", ")}`;
+      if (designMeta) await loadDesign();
+    }
+    e.target.value = "";
+  });
+  $("btn-media").addEventListener("click", () => $("file-media").click());
+  $("btn-ov").addEventListener("click", () => $("file-ov").click());
+  async function uploadMedia(kind, file) {
+    const dataB64 = await readB64(file);
+    const r = await fetch("/api/media", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind, name: file.name, dataB64 }) });
+    const j = await r.json();
+    if (j.ok) {
+      $("btn-clear-media").style.display = "inline-block";
+      assetNote.textContent = [j.media.mediaName ? "Media: " + j.media.mediaName : "", j.media.overlayName ? "Overlay: " + j.media.overlayName : ""].filter(Boolean).join(" · ");
+      reloadPreview();
+    }
+  }
+  $("file-media").addEventListener("change", async (e) => { const f = e.target.files && e.target.files[0]; if (f) await uploadMedia("media", f); e.target.value = ""; });
+  $("file-ov").addEventListener("change", async (e) => { const f = e.target.files && e.target.files[0]; if (f) await uploadMedia("overlay", f); e.target.value = ""; });
+  $("btn-clear-media").addEventListener("click", async () => {
+    await fetch("/api/media", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "clear" }) });
+    $("btn-clear-media").style.display = "none";
+    assetNote.textContent = "Media cleared.";
+    reloadPreview();
+  });
+  $("btn-folder").addEventListener("click", () => fetch("/api/open-outputs", { method: "POST" }));
+
+  // Transport controls
+  btnPlay.addEventListener("click", () => {
+    playing = !playing;
+    btnPlay.textContent = playing ? "Pause" : "Play";
+    frame.contentWindow && frame.contentWindow.postMessage({ type: "set-playing", playing }, "*");
+  });
+  $("btn-restart").addEventListener("click", () => {
+    playing = true; btnPlay.textContent = "Pause";
+    frame.contentWindow && frame.contentWindow.postMessage({ type: "restart" }, "*");
+  });
+  btnText.addEventListener("click", () => {
+    const on = btnText.dataset.on !== "1";
+    btnText.dataset.on = on ? "1" : "0";
+    btnText.textContent = on ? "Text: On" : "Text: Off";
+    frame.contentWindow && frame.contentWindow.postMessage({ type: "set-text", on }, "*");
+  });
+  scrub.addEventListener("input", () => {
+    playing = false;
+    btnPlay.textContent = "Play";
+    const t = +scrub.value;
+    timeLbl.textContent = t.toFixed(2) + " / " + loopSec.toFixed(2) + " s";
+    frame.contentWindow && frame.contentWindow.postMessage({ type: "seek", t }, "*");
+  });
+  window.addEventListener("message", ev => {
+    const d = ev.data || {};
+    if (d.type === "poc-status") { setStageMsg(d.msg); }
+    if (d.type === "poc-ready") { setStageMsg(""); }
+    if (d.type === "poc-error") { setStageMsg("Preview error:\n" + d.error, true); appendLog("PREVIEW ERROR:\n" + d.error); }
+    if (d.type === "poc-time" && playing) {
+      scrub.value = String(d.t);
+      timeLbl.textContent = d.t.toFixed(2) + " / " + d.loop.toFixed(2) + " s";
+    }
+  });
+
+  async function pollRender() {
+    const r = await fetch("/api/status");
+    const j = await r.json();
+    appendLog(j.log || "");
+    progWrap.classList.add("show");
+    progPhase.textContent = j.phase || "Working...";
+    progPct.textContent = (j.pct || 0) + "% (" + (j.elapsed || 0) + "s)";
+    progFill.style.width = (j.pct || 0) + "%";
+    if (j.running) {
+      pollTimer = setTimeout(pollRender, 350);
+    } else {
+      btnRender.disabled = false;
+      btnRender.textContent = "Render Export";
+      btnCancel.style.display = "none";
+      if (j.outFile && j.exitCode === 0) {
+        dlLink.href = "/outputs/" + encodeURIComponent(j.outFile);
+        dlLink.textContent = "Open " + j.outFile;
+        dlLink.style.display = "inline-block";
+      }
+    }
+  }
+
+  btnCancel.addEventListener("click", () => fetch("/api/cancel", { method: "POST" }));
+  btnRender.addEventListener("click", async () => {
+    if (!designMeta) return;
+    let w = designMeta.w, h = designMeta.h;
+    if (resPreset.value === "custom") { w = +$("w-in").value || 1920; h = +$("h-in").value || 1080; }
+    else if (resPreset.value !== "design") { const p = resPreset.value.split("x"); w = +p[0]; h = +p[1]; }
+
+    dlLink.style.display = "none";
+    btnRender.disabled = true;
+    btnRender.textContent = "Rendering...";
+    btnCancel.style.display = "inline-block";
+    const r = await fetch("/api/render", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        width: w, height: h,
+        fps: +$("fps").value || 30,
+        frames: +$("frames").value || 0,
+        codec: $("codec").value,
+        fast: $("fast-chk").checked,
+        outName: $("out-name").value.trim() || "altar_render.mp4"
+      })
+    });
+    const j = await r.json();
+    if (!j.ok) {
+      appendLog("Failed to start render: " + (j.error || ""));
+      btnRender.disabled = false;
+      btnRender.textContent = "Render Export";
+      btnCancel.style.display = "none";
+      return;
+    }
+    clearTimeout(pollTimer);
+    pollRender();
+  });
+})();
+</script>
+</body>
+</html>
